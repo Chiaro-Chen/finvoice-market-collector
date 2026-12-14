@@ -1,0 +1,57 @@
+name: Official source connectivity probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: official-source-probe
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Probe fixed public official sources without saving quotes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime, json, urllib.request, urllib.parse, urllib.error, hashlib, csv, io, time
+          day=(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=8)).strftime('%Y%m%d')
+          probes=[
+            ('KRX_INDICES','https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd',{'bld':'dbms/MDC/STAT/standard/MDCSTAT00101','idxIndMidclssCd':'01','trdDd':day,'share':'1','money':'1','csvxls_isNo':'false'},'https://data.krx.co.kr/contents/MDC/MDI/mdiLoader/index.cmd?menuId=MDC0201010101'),
+            ('CME_SETTLEMENTS','https://www.cmegroup.com/market-data/settlements.html',None,None),
+            ('NASDAQ_BREADTH','https://nasdaqtrader.com/dynamic/dailyfiles/daily'+day[:4]+'.csv',None,None),
+            ('NASDAQ_BREADTH_WWW','https://www.nasdaqtrader.com/dynamic/dailyfiles/daily'+day[:4]+'.csv',None,None)
+          ]
+          for code,url,form,ref in probes:
+              started=time.monotonic()
+              headers={'User-Agent':'FinanceVoice/1.0 (official public market research)'}
+              if ref: headers['Referer']=ref
+              data=urllib.parse.urlencode(form).encode() if form else None
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,data=data,headers=headers),timeout=15) as response:
+                      body=response.read(1048577)
+                      result={'source':code,'http':response.status,'finalHost':urllib.parse.urlparse(response.url).hostname,'bodyBytesRead':len(body),'withinLimit':len(body)<=1048576,'sha256':hashlib.sha256(body).hexdigest(),'durationSeconds':round(time.monotonic()-started,3),'interpretation':'connectivity only; not verified market data'}
+                      if code.startswith('NASDAQ_BREADTH') and len(body)<=1048576:
+                          rows=list(csv.reader(io.StringIO(body.decode('utf-8-sig',errors='replace'))))
+                          header=[x.strip() for x in (rows[0] if rows else [])]
+                          result['breadthHeadersPresent']=all(k in header for k in ['Date','Advances','Declines','Unchanged'])
+                          if result['breadthHeadersPresent']:
+                              dates=[]
+                              for row in rows[1:]:
+                                  try: dates.append(datetime.datetime.strptime(row[header.index('Date')].strip(),'%m/%d/%Y').date().isoformat())
+                                  except (ValueError,IndexError): pass
+                              result['datedRows']=len(dates)
+                              result['latestDataDate']=max(dates) if dates else None
+                      if code=='KRX_INDICES':
+                          try:
+                              data=json.loads(body)
+                              result['jsonValid']=True
+                              result['returnedRows']=sum(len(v) for v in data.values() if isinstance(v,list)) if isinstance(data,dict) else None
+                          except (ValueError,UnicodeDecodeError): result['jsonValid']=False
+                      print(json.dumps(result))
+              except urllib.error.HTTPError as error:
+                  print(json.dumps({'source':code,'http':error.code,'result':'source denied or unavailable','durationSeconds':round(time.monotonic()-started,3)}))
+              except Exception as error:
+                  print(json.dumps({'source':code,'result':'failed','errorType':type(error).__name__}))
+          PY
