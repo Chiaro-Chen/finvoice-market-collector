@@ -1,0 +1,68 @@
+name: Native source diagnostic 20261215
+on:
+  push:
+    branches: [repair/native-sources-20261215]
+    paths: [.github/workflows/native-source-diagnostic.yml]
+permissions:
+  contents: read
+concurrency:
+  group: native-source-diagnostic-20261215
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Bounded public-source diagnostics without secrets or raw quotes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import csv,datetime,hashlib,io,json,re,time,urllib.request,urllib.error
+          CAP=524288
+          TARGET="2026-12-14"
+          sources=[
+          ("CME_CL_SETTLEMENTS","https://www.cmegroup.com/CmeWS/mvc/Settlements/Futures/Settlements/425/FUT?strategy=DEFAULT&tradeDate=12%2F14%2F2026&pageSize=500","settlements"),
+          ("CME_CL_CALENDAR","https://www.cmegroup.com/CmeWS/mvc/ProductCalendar/Future/425","calendar"),
+          ("CME_CL_QUOTES","https://www.cmegroup.com/CmeWS/mvc/quotes/v2/425","quotes"),
+          ("ESIGNAL_SB_H27","https://quotes.esignal.com/esignalprod/quote.action?symbol=SB+H27&types=future","vendor"),
+          ("NAVER_KOSPI","https://m.stock.naver.com/api/index/KOSPI/price?pageSize=30","naver"),
+          ("YAHOO_N225","https://query1.finance.yahoo.com/v8/finance/chart/%5EN225?range=1mo&interval=1d","yahoo"),
+          ("NASDAQ_BREADTH","https://nasdaqtrader.com/dynamic/dailyfiles/daily2026.csv","csv")]
+          results=[]
+          for name,url,kind in sources:
+           start=time.monotonic()
+           item={"source":name,"targetDate":TARGET,"obtainedAt":datetime.datetime.now(datetime.timezone.utc).isoformat(),"readyForPublication":False}
+           try:
+            req=urllib.request.Request(url,headers={"User-Agent":"FinanceVoice/1.0 public source diagnostic","Accept":"application/json,text/html,text/csv"})
+            with urllib.request.urlopen(req,timeout=12) as r:
+             b=r.read(CAP+1)
+             item["http"]=r.status
+            if len(b)>CAP: raise ValueError("response_limit")
+            item.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+            text=b.decode("utf-8",errors="replace")
+            if kind in ["settlements","calendar","quotes","naver","yahoo"]:
+             d=json.loads(text)
+             if kind=="settlements": item.update(declaredDate=d.get("tradeDate"),rows=len(d.get("settlements",[])),empty=d.get("empty"),reportType=d.get("reportType"))
+             elif kind=="calendar": item["rows"]=len(d) if isinstance(d,list) else 0
+             elif kind=="quotes": item.update(declaredDate=d.get("tradeDate"),rows=len(d.get("quotes",[])))
+             elif kind=="naver": item.update(latestDate=max((x.get("localTradedAt","") for x in d),default=None),targetPresent=any(x.get("localTradedAt")==TARGET for x in d))
+             else:
+              x=d["chart"]["result"][0]; dates=[datetime.datetime.fromtimestamp(t,datetime.timezone.utc).date().isoformat() for t in x.get("timestamp",[])]
+              item.update(latestDate=max(dates,default=None),targetPresent=TARGET in dates)
+            elif kind=="vendor":
+             item.update(hasNewSettle="New Settle" in text,hasOldSettle="Old Settle" in text,hasContract="H27" in text)
+            else:
+             dates=[]
+             for row in csv.reader(io.StringIO(text)):
+              if not row:continue
+              v=row[0].strip()
+              for fmt in ("%m/%d/%Y","%m/%d/%y","%Y-%m-%d"):
+               try:dates.append(datetime.datetime.strptime(v,fmt).date().isoformat());break
+               except ValueError:pass
+             item.update(latestDate=max(dates,default=None),datedRows=len(dates),targetPresent=TARGET in dates)
+           except urllib.error.HTTPError as e:item.update(http=e.code,error="http_error")
+           except Exception as e:item["error"]=type(e).__name__
+           item["seconds"]=round(time.monotonic()-start,3)
+           results.append(item)
+          print(json.dumps({"diagnosticOnly":True,"scheduled":False,"aiCalls":0,"r2Writes":0,"newsWrites":0,"results":results},ensure_ascii=False))
+          PY
