@@ -1,0 +1,13 @@
+{
+  "enabled": false,
+  "scope": "tw-shadow-private",
+  "expiresAt": "REQUIRES_OWNER_APPROVAL",
+  "audience": "REQUIRES_APPROVED_SITE_AUDIENCE",
+  "repositoryId": "REQUIRES_VERIFIED_IMMUTABLE_REPOSITORY_ID",
+  "repository": "Chiaro-Chen/finvoice-market-collector",
+  "ref": "refs/heads/main",
+  "subject": "repo:Chiaro-Chen/finvoice-market-collector:ref:refs/heads/main",
+  "workflowRef": "Chiaro-Chen/finvoice-market-collector/.github/workflows/tw-shadow.yml@refs/heads/main",
+  "commit": "REQUIRES_OWNER_APPROVED_FULL_COMMIT_SHA",
+  "revokedAt": null
+}
