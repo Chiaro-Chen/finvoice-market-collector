@@ -35,5 +35,10 @@ jobs:
             console.log(JSON.stringify({test:action,status:response.status,expected,passed:response.status===expected,responseBytes:Buffer.byteLength(text)}));
             if(response.status!==expected)throw Error('Isolation assertion failed');
           }
+          if(process.env.EXPECT==='authorized'){
+            for(const [action,method,expected]of [['revoke-self','POST',200],['probe','GET',403]]){
+              const r=await fetch(origin+'/api/market-shadow/v1/'+action,{method,headers:{authorization:'Bearer '+id.value},redirect:'error'});await r.text();console.log(JSON.stringify({test:action==='probe'?'old-token-after-revocation':action,status:r.status,expected,passed:r.status===expected}));if(r.status!==expected)throw Error('Revocation assertion failed');
+            }
+          }
           console.log(JSON.stringify({elapsedMs:Math.round(performance.now()-started),maxRssKiB:process.resourceUsage().maxRSS,officialMarketRequests:0,publicWrites:0,aiCalls:0}));
           JS
