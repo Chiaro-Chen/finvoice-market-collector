@@ -1,0 +1,39 @@
+name: Market shadow OIDC isolation probe
+on:
+  workflow_dispatch:
+    inputs:
+      expect:
+        description: Expected probe authorization
+        type: choice
+        options: [authorized, denied]
+        default: authorized
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      EXPECT: ${{ inputs.expect }}
+    steps:
+      - name: Test short-lived market-only authorization without collecting prices
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          const started=performance.now();
+          const origin='https://finance-voice-zh-1103.pipedsheep.chatgpt.site';
+          const url=new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+          if(url.protocol!=='https:'||!url.hostname.endsWith('.actions.githubusercontent.com'))throw Error('OIDC host');
+          url.searchParams.set('audience',origin+'/market-shadow');
+          const idResponse=await fetch(url,{headers:{authorization:'Bearer '+process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN},redirect:'error'});
+          const id=await idResponse.json();if(!id.value)throw Error('OIDC unavailable');
+          const checks=[['probe',process.env.EXPECT==='authorized'?200:403,'GET'],['state',403,'GET'],['reserve',403,'POST'],['collect',403,'POST']];
+          for(const [action,expected,method]of checks){
+            const response=await fetch(origin+'/api/market-shadow/v1/'+action+'?date=2026-12-16',{method,headers:{authorization:'Bearer '+id.value,'content-type':'application/json'},...(method==='POST'?{body:JSON.stringify({date:'2026-12-16',source:'index',requestId:'probe-no-market'})}:{}),redirect:'error'});
+            const text=await response.text();
+            console.log(JSON.stringify({test:action,status:response.status,expected,passed:response.status===expected,responseBytes:Buffer.byteLength(text)}));
+            if(response.status!==expected)throw Error('Isolation assertion failed');
+          }
+          console.log(JSON.stringify({elapsedMs:Math.round(performance.now()-started),maxRssKiB:process.resourceUsage().maxRSS,officialMarketRequests:0,publicWrites:0,aiCalls:0}));
+          JS
