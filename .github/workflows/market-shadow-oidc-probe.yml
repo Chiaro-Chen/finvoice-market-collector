@@ -30,14 +30,14 @@ jobs:
           const id=await idResponse.json();if(!id.value)throw Error('OIDC unavailable');
           const checks=[['probe',process.env.EXPECT==='authorized'?200:403,'GET'],['state',403,'GET'],['reserve',403,'POST'],['collect',403,'POST']];
           for(const [action,expected,method]of checks){
-            const response=await fetch(origin+'/api/market-shadow/v1/'+action+'?date=2026-12-16',{method,headers:{authorization:'Bearer '+id.value,'content-type':'application/json'},...(method==='POST'?{body:JSON.stringify({date:'2026-12-16',source:'index',requestId:'probe-no-market'})}:{}),redirect:'error'});
+            const response=await fetch(origin+'/api/market-shadow/v1/'+action+'?date=2026-12-16',{method,headers:{'x-market-oidc':'Bearer '+id.value,authorization:'Bearer '+id.value,'content-type':'application/json'},...(method==='POST'?{body:JSON.stringify({date:'2026-12-16',source:'index',requestId:'probe-no-market'})}:{}),redirect:'error'});
             const text=await response.text();
             console.log(JSON.stringify({test:action,status:response.status,expected,passed:response.status===expected,responseBytes:Buffer.byteLength(text)}));
             if(response.status!==expected)throw Error('Isolation assertion failed');
           }
           if(process.env.EXPECT==='authorized'){
             for(const [action,method,expected]of [['revoke-self','POST',200],['probe','GET',403]]){
-              const r=await fetch(origin+'/api/market-shadow/v1/'+action,{method,headers:{authorization:'Bearer '+id.value},redirect:'error'});await r.text();console.log(JSON.stringify({test:action==='probe'?'old-token-after-revocation':action,status:r.status,expected,passed:r.status===expected}));if(r.status!==expected)throw Error('Revocation assertion failed');
+              const r=await fetch(origin+'/api/market-shadow/v1/'+action,{method,headers:{'x-market-oidc':'Bearer '+id.value,authorization:'Bearer '+id.value},redirect:'error'});await r.text();console.log(JSON.stringify({test:action==='probe'?'old-token-after-revocation':action,status:r.status,expected,passed:r.status===expected}));if(r.status!==expected)throw Error('Revocation assertion failed');
             }
           }
           console.log(JSON.stringify({elapsedMs:Math.round(performance.now()-started),maxRssKiB:process.resourceUsage().maxRSS,officialMarketRequests:0,publicWrites:0,aiCalls:0}));
