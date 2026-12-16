@@ -12,7 +12,7 @@ export async function oidc(token,grant,{now=Date.now(),jwks}={}){
  const h=JSON.parse(new TextDecoder().decode(decode(parts[0]))),c=JSON.parse(new TextDecoder().decode(decode(parts[1])));
  if(h.alg!=='RS256'||typeof h.kid!=='string'||h.jku||h.x5u)throw Error('jwt-header');
  const sec=now/1000;
- if(c.iss!==ISSUER||c.aud!==grant.audience||c.sub!==grant.subject||String(c.repository_id)!==grant.repositoryId||c.repository!==grant.repository||c.ref!==grant.ref||c.workflow_ref!==grant.workflowRef||c.sha!==grant.commit)throw Error('claims');
+ for(const [field,expected]of Object.entries({iss:ISSUER,aud:grant.audience,sub:grant.subject,repository_id:grant.repositoryId,repository:grant.repository,ref:grant.ref,workflow_ref:grant.workflowRef,sha:grant.commit}))if(String(c[field])!==expected)throw Error('claims-'+field);
  if(!['schedule','workflow_dispatch'].includes(c.event_name)||!/^\d+$/.test(c.run_id||''))throw Error('event');
  if(![c.exp,c.iat,c.nbf].every(Number.isFinite)||c.exp<=sec||c.iat>sec+30||c.nbf>sec+30||c.iat<sec-600||c.exp-c.iat>600||c.exp<c.iat||typeof c.jti!=='string')throw Error('jwt-time');
  const keys=await jwks(h.kid),j=keys.keys?.find(k=>k.kid===h.kid&&k.kty==='RSA'&&(!k.alg||k.alg==='RS256'));if(!j)throw Error('kid');
@@ -20,7 +20,7 @@ export async function oidc(token,grant,{now=Date.now(),jwks}={}){
  if(!await crypto.subtle.verify('RSASSA-PKCS1-v1_5',key,decode(parts[2]),enc.encode(parts[0]+'.'+parts[1])))throw Error('signature');
  return {runId:c.run_id,event:c.event_name,sha:c.sha,eligibleSchedule:c.event_name==='schedule'};
 }
-export function createService({bucket,grant,now=()=>new Date(),jwks,loadGrant=async()=>grant,isOwner=()=>false,resolveArticle=async()=>null,getRunInfo=async()=>null,reserveSharedBudget,termsConfirmed=false,budgetCoordinatorReady=false}={}){
+export function createService({bucket,grant,now=()=>new Date(),jwks,loadGrant=async()=>grant,isOwner=()=>false,resolveArticle=async()=>null,getRunInfo=async()=>null,revokeGrant,reserveSharedBudget,termsConfirmed=false,budgetCoordinatorReady=false}={}){
  const headers={'cache-control':'private, no-store','x-robots-tag':'noindex, nofollow','content-type':'application/json;charset=utf-8'};
  const reply=(x,status=200)=>new Response(JSON.stringify(x),{status,headers});
  const read=async k=>{const o=await bucket.get(PREFIX+k);return o?{data:await o.json(),etag:o.etag}:null;};
@@ -33,10 +33,22 @@ export function createService({bucket,grant,now=()=>new Date(),jwks,loadGrant=as
    try{const date=day(u.searchParams.get('date')||taipei(time)),s=await read('days/'+date+'.json');return new Response(s?.data.snapshot?previewHtml(s.data.snapshot,s.data.status==='verified-core-latest-attempt-failed'?'最新來源核對失敗，以下保留前次已核對快照':'私有影子預覽'):'<meta charset="utf-8"><p>尚無私有影子快照。</p>',{headers:{...headers,'content-type':'text/html;charset=utf-8'}});}catch{return reply({error:'invalid-date'},400);}
   }
   if(!u.pathname.startsWith('/api/market-shadow/v1/'))return reply({error:'no-route'},404);
-  let currentGrant;try{currentGrant=await loadGrant();}catch{return reply({error:'grant-unavailable'},503);}if(!currentGrant?.enabled)return reply({error:'shadow-not-enabled'},503);
-  let claims;try{const token=r.headers.get('authorization')?.match(/^Bearer (.+)$/)?.[1];claims=await oidc(token,currentGrant,{now:time.getTime(),jwks});}catch{return reply({error:'unauthorized'},403);}
+  let currentGrant;try{currentGrant=await loadGrant();}catch{return reply({error:'grant-unavailable'},503);}if(!currentGrant?.enabled)return reply({error:'shadow-not-enabled'},currentGrant?.revokedAt?403:503);
+  let claims;try{const token=(r.headers.get('x-market-oidc')||r.headers.get('authorization'))?.match(/^Bearer (.+)$/)?.[1];claims=await oidc(token,currentGrant,{now:time.getTime(),jwks});}catch(e){const reason=/^(jwt|claims|grant|kid|signature|jwks)/.test(e.message||'')?e.message:/Invalid redirect/i.test(e.message||'')?'fetch-redirect-runtime':'verification-failed';console.error('market-shadow-oidc-denied:'+reason);return reply({error:'unauthorized'},403);}
   try{
-   const action=u.pathname.slice('/api/market-shadow/v1/'.length);if(!['state','pending','reserve','source','verify','compare'].includes(action))return reply({error:'scope'},403);
+   const action=u.pathname.slice('/api/market-shadow/v1/'.length);if(!['probe','revoke-self','state','pending','reserve','source','verify','compare'].includes(action))return reply({error:'scope'},403);
+   if(currentGrant.probeOnly&&!['probe','revoke-self'].includes(action))return reply({error:'probe-only-scope'},403);
+   if(action==='revoke-self'&&r.method==='POST'){
+    if(!currentGrant.probeOnly||typeof revokeGrant!=='function')return reply({error:'scope'},403);
+    const g=await revokeGrant(currentGrant,time);return reply({revoked:!g.enabled&&!!g.revokedAt,publicWrites:0});
+   }
+   if(action==='probe'&&['GET','POST'].includes(r.method)){
+    const input=r.method==='POST'?await payload(r):{},started=performance.now(),v=await getRunInfo(claims.runId,currentGrant,input.githubReadToken);
+    if(!v||String(v.id)!==claims.runId||v.event!==claims.event||v.head_sha!==claims.sha)throw Error('run-metadata-unavailable');
+    const record={runId:claims.runId,event:claims.event,workflowCreatedAt:v.created_at,workflowStartedAt:v.run_started_at,observedAt:time.toISOString(),scope:'tw-shadow-private',probeOnly:!!currentGrant.probeOnly,eligibleSchedule:false,officialMarketRequests:0,publicWrites:0};
+    const key=PREFIX+'probe/'+claims.runId+'.json',text=JSON.stringify(record);await bucket.put(key,text,{onlyIf:{etagDoesNotMatch:'*'}});const back=await bucket.get(key);if(!back||await back.text()!==text)throw Error('probe-readback');
+    return reply({authorized:true,runId:claims.runId,event:claims.event,probeOnly:!!currentGrant.probeOnly,readback:true,elapsedMs:performance.now()-started,storedBytes:enc.encode(text).length,eligibleSchedule:false,publicWrites:0});
+   }
    if(action==='pending'&&r.method==='GET'){const page=await bucket.list({prefix:PREFIX+'days/',limit:100});if(page.truncated)throw Error('pending-pagination-required');const dates=[];for(const o of page.objects){const x=await bucket.get(o.key),s=await x.json();if(Date.parse(s.date+'T00:00:00Z')>=Date.parse(taipei(time)+'T00:00:00Z')-7*86400000&&(s.snapshot?.coreStatus!=='verified'||['institutions','margin'].some(k=>s.snapshot?.supplemental?.[k]?.status!=='verified')))dates.push(s.date);}return reply({dates});}
    const input=r.method==='GET'?{date:u.searchParams.get('date')}:await payload(r),date=day(input.date),k='days/'+date+'.json';
    if(date>taipei(time))return reply({error:'future'},400);
@@ -44,7 +56,7 @@ export function createService({bucket,grant,now=()=>new Date(),jwks,loadGrant=as
    if(r.method!=='POST')return reply({error:'method'},405);
    if(Date.parse(date+'T00:00:00Z')<Date.parse(taipei(time)+'T00:00:00Z')-7*86400000||(date===taipei(time)&&taipeiMinute(time)<840))return reply({error:'outside-current-afterclose'},409);
    const initial=()=>({date,status:'waiting',sources:{},reservations:{},runRecords:{},snapshot:null,comparison:null});
-   async function runStamp(){const k='runs/'+claims.runId+'.json',old=await read(k);let x=old?.data;if(!x){const v=await getRunInfo(claims.runId,currentGrant);if(!v||String(v.id)!==claims.runId||v.event!==claims.event||v.head_sha!==claims.sha||!Number.isFinite(Date.parse(v.created_at))||!Number.isFinite(Date.parse(v.run_started_at))||Date.parse(v.run_started_at)>time.getTime()+30000||Date.parse(v.created_at)>time.getTime()+30000)throw Error('run-metadata-unavailable');x={runId:claims.runId,event:claims.event,sha:claims.sha,workflowCreatedAt:v.created_at,workflowStartedAt:v.run_started_at};await bucket.put(PREFIX+k,JSON.stringify(x),{onlyIf:{etagDoesNotMatch:'*'}});}return {...claims,...x,nominalWindowStart:date+'T14:00:00+08:00',nominalBasis:'configured-daily-window-not-GitHub-enqueue-proof',seenAt:time.toISOString()};}
+   async function runStamp(){const k='runs/'+claims.runId+'.json',old=await read(k);let x=old?.data;if(!x){const v=await getRunInfo(claims.runId,currentGrant,input.githubReadToken);if(!v||String(v.id)!==claims.runId||v.event!==claims.event||v.head_sha!==claims.sha||!Number.isFinite(Date.parse(v.created_at))||!Number.isFinite(Date.parse(v.run_started_at))||Date.parse(v.run_started_at)>time.getTime()+30000||Date.parse(v.created_at)>time.getTime()+30000)throw Error('run-metadata-unavailable');x={runId:claims.runId,event:claims.event,sha:claims.sha,workflowCreatedAt:v.created_at,workflowStartedAt:v.run_started_at};await bucket.put(PREFIX+k,JSON.stringify(x),{onlyIf:{etagDoesNotMatch:'*'}});}return {...claims,...x,nominalWindowStart:date+'T14:00:00+08:00',nominalBasis:'configured-daily-window-not-GitHub-enqueue-proof',seenAt:time.toISOString()};}
    if(action==='reserve'){
     if(!termsConfirmed||!budgetCoordinatorReady||typeof reserveSharedBudget!=='function')return reply({error:'terms-and-shared-budget-not-approved'},503);
     if(!SOURCES.includes(input.source)||!/^[-a-zA-Z0-9]{8,100}$/.test(input.requestId||''))throw Error('source-or-request');const stamp=await runStamp();
@@ -74,7 +86,7 @@ export function createService({bucket,grant,now=()=>new Date(),jwks,loadGrant=as
     const snapshot=verifyBundle(raw,date,{now:time,observations:obs,run:stamp}),hash=await digest(JSON.stringify(snapshot));
     await bucket.put(PREFIX+'snapshots/'+date+'/'+hash+'.json',JSON.stringify(snapshot),{onlyIf:{etagDoesNotMatch:'*'}});
     const reread=await bucket.get(PREFIX+'snapshots/'+date+'/'+hash+'.json');if(!reread||await digest(await reread.text())!==hash)throw Error('snapshot-readback');
-    const state2=await cas(k,s=>{s.lastVerification={hash,status:snapshot.coreStatus,at:time.toISOString(),errors:snapshot.errors};if(snapshot.coreStatus==='verified'||s.snapshot?.coreStatus!=='verified'){s.snapshot=snapshot;s.snapshotHash=hash;s.status=snapshot.coreStatus;s.completedAt=snapshot.coreStatus==='verified'?time.toISOString():null;}else s.status='verified-core-latest-attempt-failed';s.runRecords[claims.runId]=stamp;return s;});
+    const state2=await cas(k,s=>{s.lastVerification={hash,status:snapshot.coreStatus,at:time.toISOString(),errors:snapshot.errors};if(['verified','partially-verified'].includes(snapshot.coreStatus)||!['verified','partially-verified'].includes(s.snapshot?.coreStatus)){s.snapshot=snapshot;s.snapshotHash=hash;s.status=snapshot.coreStatus;s.completedAt=snapshot.coreStatus==='verified'?time.toISOString():null;}else s.status='verified-core-latest-attempt-failed';s.runRecords[claims.runId]=stamp;return s;});
     return reply({status:state2.status,hash,readback:true,eligibleSchedule:claims.eligibleSchedule,publicWrites:0});
    }
    if(action==='compare'){
@@ -84,5 +96,5 @@ export function createService({bucket,grant,now=()=>new Date(),jwks,loadGrant=as
  };
 }
 let keyCache=null,keyCacheUntil=0;
-export async function githubJwks(kid){if(keyCache&&Date.now()<keyCacheUntil&&(!kid||keyCache.keys?.some(k=>k.kid===kid)))return keyCache;const r=await fetch(ISSUER+'/.well-known/jwks',{redirect:'error',signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('jwks');const t=await r.text();if(t.length>65536)throw Error('jwks-size');keyCache=JSON.parse(t);keyCacheUntil=Date.now()+300000;return keyCache;}
-export async function githubRunInfo(id,grant){if(!/^\d+$/.test(id)||!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(grant.repository))throw Error('run-id');const r=await fetch('https://api.github.com/repos/'+grant.repository+'/actions/runs/'+id,{headers:{accept:'application/vnd.github+json','User-Agent':'FinanceVoice-market-shadow'},redirect:'error',signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('run-api');const t=await r.text();if(t.length>131072)throw Error('run-size');return JSON.parse(t);}
+export async function githubJwks(kid){if(keyCache&&Date.now()<keyCacheUntil&&(!kid||keyCache.keys?.some(k=>k.kid===kid)))return keyCache;const r=await fetch(ISSUER+'/.well-known/jwks',{redirect:'manual',signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('jwks');const t=await r.text();if(t.length>65536)throw Error('jwks-size');keyCache=JSON.parse(t);keyCacheUntil=Date.now()+300000;return keyCache;}
+export async function githubRunInfo(id,grant,readToken){if(!/^\d+$/.test(id)||!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(grant.repository))throw Error('run-id');const r=await fetch('https://api.github.com/repos/'+grant.repository+'/actions/runs/'+id,{headers:{accept:'application/vnd.github+json','User-Agent':'FinanceVoice-market-shadow',...(typeof readToken==='string'&&/^[A-Za-z0-9_]{20,512}$/.test(readToken)?{authorization:'Bearer '+readToken}:{})},redirect:'manual',signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('run-api-'+r.status);const t=await r.text();if(t.length>131072)throw Error('run-size');return JSON.parse(t);}

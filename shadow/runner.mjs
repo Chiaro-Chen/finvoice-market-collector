@@ -12,20 +12,17 @@ async function main(){
  async function api(action,body,method='POST'){
   const url=new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);if(url.protocol!=='https:'||!url.hostname.endsWith('.actions.githubusercontent.com'))throw Error('oidc-request-host');url.searchParams.set('audience',audience);
   const id=await fetch(url,{headers:{authorization:'Bearer '+process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN},redirect:'error',signal:AbortSignal.timeout(10000)}).then(r=>r.json());if(!id.value)throw Error('oidc-token');
-  const r=await fetch(new URL('/api/market-shadow/v1/'+action+(method==='GET'?'?date='+date:''),target),{method,headers:{authorization:'Bearer '+id.value,'content-type':'application/json'},...(method==='GET'?{}:{body:JSON.stringify({date,...body})}),redirect:'error',signal:AbortSignal.timeout(15000)});
+  const r=await fetch(new URL('/api/market-shadow/v1/'+action+(method==='GET'?'?date='+date:''),target),{method,headers:{authorization:'Bearer '+id.value,'content-type':'application/json'},...(method==='GET'?{}:{body:JSON.stringify({date,...body,githubReadToken:process.env.GH_RUN_READ_TOKEN})}),redirect:'error',signal:AbortSignal.timeout(15000)});
   if(!r.ok)throw Error('service-'+r.status);return r.json();
  }
  const pending=await api('pending',{},'GET');let requests=0;const dates=[...new Set([date,...pending.dates])];for(const targetDate of dates){date=targetDate;const state=await api('state',{},'GET');
  for(const source of ['index','check','ohlc','volume','institutions','margin']){
   const prev=state.sources?.[source];if((prev?.attempts||0)>=8)continue;if(state.snapshot?.coreStatus==='verified'&&['index','check','ohlc'].includes(source))continue;if(source==='volume'&&state.snapshot?.facts?.volumeCrosscheck==='matched')continue;if(['institutions','margin'].includes(source)&&state.snapshot?.supplemental?.[source]?.status==='verified')continue;if(date===taipei(time)&&((source==='institutions'&&taipeiMinute(time)<900)||(source==='margin'&&taipeiMinute(time)<1140)))continue;if(prev?.nextDueAt&&Date.parse(prev.nextDueAt)>time.getTime())continue;
-  // A ticket is required for EACH external request; no retry inside a ticket.
-  const requestId=date+'-'+source+'-'+(process.env.GITHUB_RUN_ATTEMPT||'1');let ticket;
-  try{ticket=await api('reserve',{source,requestId});}catch{continue;}
-  if(ticket.used)continue;let raw=null,error=null;
-  try{requests++;raw=await bounded(await fetch(officialUrl(source,date),{redirect:'error',headers:{'User-Agent':'FinanceVoice/1.0 public official market collector'},signal:AbortSignal.timeout(10000)}));JSON.parse(raw);}catch(e){raw=null;error=String(e.message).slice(0,80);}
-  await api('source',{source,ticket:ticket.id,raw,error});
+  // The backend coordinates a single shared official download/cache with the old engine.
+  // GitHub never receives raw quotes or persisted source credentials.
+  await api('collect',{source});
  }
  const result=await api('verify',{});const comparison=await api('compare',{});
- console.log(JSON.stringify({runId:process.env.GITHUB_RUN_ID,status:result.status,eligibleSchedule:result.eligibleSchedule,readback:result.readback,comparison:comparison.status,officialRequests:requests,publicWrites:0}));}
+ console.log(JSON.stringify({runId:process.env.GITHUB_RUN_ID,status:result.status,eligibleSchedule:result.eligibleSchedule,readback:result.readback,comparison:comparison.status,directOfficialRequests:0,sharedSourceCoordinator:true,publicWrites:0}));}
 }
 if(process.argv[1]&&import.meta.url===new URL('file://'+process.argv[1]).href)main().catch(()=>{console.log(JSON.stringify({status:'failed-check-private-service-log',publicWrites:0}));process.exitCode=1;});
